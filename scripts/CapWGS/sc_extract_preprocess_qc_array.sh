@@ -27,11 +27,17 @@ if [ -f "${REFERENCE_INPUT}" ]; then
     # Direct path to FASTA file
     REFERENCE="${REFERENCE_INPUT}"
 elif [ -d "${REFERENCE_INPUT}" ]; then
-    # Directory - search for FASTA file in standard locations
-    if [ -f "${REFERENCE_INPUT}/BWAIndex/genome.fa" ]; then
+    # Directory - search for FASTA file in standard locations (including GATK *.fasta)
+    if [ -f "${REFERENCE_INPUT}/Homo_sapiens_assembly38.fasta" ]; then
+        REFERENCE="${REFERENCE_INPUT}/Homo_sapiens_assembly38.fasta"
+    elif [ -f "${REFERENCE_INPUT}/BWAIndex/genome.fa" ]; then
         REFERENCE="${REFERENCE_INPUT}/BWAIndex/genome.fa"
     elif [ -f "${REFERENCE_INPUT}/genome.fa" ]; then
         REFERENCE="${REFERENCE_INPUT}/genome.fa"
+    elif compgen -G "${REFERENCE_INPUT}/"*.fasta > /dev/null 2>&1; then
+        REFERENCE=$(ls "${REFERENCE_INPUT}/"*.fasta 2>/dev/null | head -1)
+    elif compgen -G "${REFERENCE_INPUT}/BWAIndex/"*.fasta > /dev/null 2>&1; then
+        REFERENCE=$(ls "${REFERENCE_INPUT}/BWAIndex/"*.fasta 2>/dev/null | head -1)
     elif compgen -G "${REFERENCE_INPUT}/BWAIndex/"*.fa > /dev/null 2>&1; then
         REFERENCE=$(ls "${REFERENCE_INPUT}/BWAIndex/"*.fa 2>/dev/null | head -1)
     elif compgen -G "${REFERENCE_INPUT}/BWAIndex/"*.fna > /dev/null 2>&1; then
@@ -108,10 +114,14 @@ echo "Step 1: Extracting reads for barcode ${BARCODE}..."
 
 module load SAMtools
 
-# Extract reads for this barcode, filtering out secondary/supplementary alignments to avoid duplicates
+# Extract reads for this barcode, filtering out secondary/supplementary alignments to avoid duplicates,
+# and set per-cell @RG SM:${BARCODE} so both bcftools and GATK produce uniquely named single-cell GVCFs.
 # -F 0x900 filters out secondary (0x100) and supplementary (0x800) alignments
 samtools view -h -F 0x900 "${BULK_BAM}" | \
     grep -E "^@|CB:Z:${BARCODE}" | \
+    samtools addreplacerg -m overwrite_all \
+        -r "ID:${BARCODE}" -r "SM:${BARCODE}" -r "PL:ILLUMINA" -r "LB:${BARCODE}" -r "PU:unit1" \
+        -u - | \
     samtools sort -@ 4 -o "${RAW_BAM}"
 
 samtools index "${RAW_BAM}"
@@ -196,10 +206,13 @@ echo "Step 4: Generating bigwig (${BINSIZE}bp bins)..."
 
 module load deepTools
 
+# Exclude PCR/optical duplicates and low-MAPQ multi-mappers so BigWig/Lorenz/Gini reflect unique mappable coverage
 bamCoverage -b "${PREPROCESSED_BAM}" -o "${BIGWIG}" \
-    --binSize ${BINSIZE} -of bigwig -p 4
+    --binSize ${BINSIZE} --ignoreDuplicates --minMappingQuality 20 -of bigwig -p 4
 
 module unload deepTools
+# Clear any stale Python 3.7 PYTHONPATH left by the deepTools module before activating micromamba
+unset PYTHONPATH
 
 echo "✓ Bigwig complete"
 echo ""

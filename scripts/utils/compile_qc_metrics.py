@@ -15,8 +15,12 @@ import pandas as pd
 from pathlib import Path
 import re
 
-def parse_picard_metrics(filepath):
-    """Parse a Picard metrics file and return metrics as a dictionary"""
+def parse_picard_metrics(filepath, category=None):
+    """Parse a Picard metrics file and return metrics as a dictionary.
+
+    If `category` is given (e.g., 'PAIR' for CollectAlignmentSummaryMetrics),
+    select the matching CATEGORY row, falling back to 'UNPAIRED' or the first data row.
+    """
     metrics = {}
 
     with open(filepath, 'r') as f:
@@ -32,14 +36,30 @@ def parse_picard_metrics(filepath):
     if header_idx is None:
         return metrics
 
-    # Parse header and data
+    # Parse header and all contiguous data rows
     header = lines[header_idx].strip().split('\t')
-    data = lines[header_idx + 1].strip().split('\t')
+    data_rows = []
+    for line in lines[header_idx + 1:]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            break
+        data_rows.append(stripped.split('\t'))
 
-    # Create dictionary from header and data
-    for h, d in zip(header, data):
+    if not data_rows:
+        return metrics
+
+    selected = data_rows[0]
+    if category is not None and 'CATEGORY' in header:
+        cat_idx = header.index('CATEGORY')
+        for preferred in (category, 'UNPAIRED'):
+            match = [r for r in data_rows if len(r) > cat_idx and r[cat_idx] == preferred]
+            if match:
+                selected = match[0]
+                break
+
+    # Create dictionary from header and selected data row
+    for h, d in zip(header, selected):
         try:
-            # Try to convert to numeric
             metrics[h] = float(d) if '.' in d else int(d)
         except ValueError:
             metrics[h] = d
@@ -76,10 +96,10 @@ def compile_qc_metrics(qc_dir):
         # Parse all metrics files for this barcode
         sample_metrics = {'barcode': barcode}
 
-        # Alignment metrics
+        # Alignment metrics (use PAIR row for paired-end data, not FIRST_OF_PAIR)
         align_file = qc_path / f"{barcode}_alignment_metrics.txt"
         if align_file.exists():
-            align_data = parse_picard_metrics(align_file)
+            align_data = parse_picard_metrics(align_file, category='PAIR')
             # Extract key alignment metrics
             if 'PCT_PF_READS_ALIGNED' in align_data:
                 sample_metrics['pct_reads_aligned'] = align_data['PCT_PF_READS_ALIGNED']
@@ -112,6 +132,8 @@ def compile_qc_metrics(qc_dir):
                 sample_metrics['read_pairs_examined'] = dup_data['READ_PAIRS_EXAMINED']
             if 'READ_PAIR_DUPLICATES' in dup_data:
                 sample_metrics['read_pair_duplicates'] = dup_data['READ_PAIR_DUPLICATES']
+            if 'ESTIMATED_LIBRARY_SIZE' in dup_data:
+                sample_metrics['estimated_library_size'] = dup_data['ESTIMATED_LIBRARY_SIZE']
 
         # WGS metrics
         wgs_file = qc_path / f"{barcode}_wgs_metrics.txt"
@@ -125,6 +147,10 @@ def compile_qc_metrics(qc_dir):
                 sample_metrics['pct_1x'] = wgs_data['PCT_1X']
             if 'PCT_10X' in wgs_data:
                 sample_metrics['pct_10x'] = wgs_data['PCT_10X']
+            if 'PCT_EXC_MAPQ' in wgs_data:
+                sample_metrics['pct_exc_mapq'] = wgs_data['PCT_EXC_MAPQ']
+            if 'PCT_EXC_OVERLAP' in wgs_data:
+                sample_metrics['pct_exc_overlap'] = wgs_data['PCT_EXC_OVERLAP']
 
         # Gini coefficient (from Lorenz curve analysis)
         gini_file = qc_path / f"{barcode}_gini.txt"

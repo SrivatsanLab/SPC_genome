@@ -185,9 +185,9 @@ fi
 SAM_FILE="${TMP_DIR}/${chunk}.sam"
 
 echo "Aligning with BWA-MEM"
-# Add read group for GATK compatibility
+# Add read group for GATK compatibility (use default -c 500; -c 1 drops ~18% of uniquely mappable reads)
 RG="@RG\tID:${SAMPLE_NAME}\tSM:${SAMPLE_NAME}\tPL:ILLUMINA\tLB:${SAMPLE_NAME}"
-bwa mem -t 4 -c 1 -C -R "${RG}" -o "${SAM_FILE}" "${BWA_INDEX}" "${READ1}" "${READ2}" \
+bwa mem -t 4 -C -R "${RG}" -o "${SAM_FILE}" "${BWA_INDEX}" "${READ1}" "${READ2}" \
   2> >(tee "${TMP_DIR}/bwa_stats_chunk_${chunk}.txt" >&2)
 
 # Delete fastq's

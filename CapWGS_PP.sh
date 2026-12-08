@@ -3,6 +3,9 @@
 #SBATCH -c 36 
 #SBATCH -t 8-00:00:00
 
+set -euo pipefail
+
+THREADS="${SLURM_CPUS_PER_TASK:-36}"
 mkdir -p SLURM_outs/
 
 # Function to wait for a SLURM job to complete
@@ -11,9 +14,10 @@ wait_for_job() {
     while squeue -j "$job_id" -h -t PENDING,RUNNING 2>/dev/null | grep -q .; do
         sleep 60
     done
-    # Check if any tasks failed
-    if sacct -j "$job_id" --format=State -n | grep -q FAILED; then
-        echo "Job $job_id had failures" >&2
+    # Check if any tasks failed, timed out, OOM'd, or were cancelled
+    if sacct -j "$job_id" --format=State -n -X | grep -Eq 'FAILED|TIMEOUT|OUT_OF_MEMORY|CANCELLED|NODE_FAIL'; then
+        echo "ERROR: Job $job_id had failed/aborted tasks:" >&2
+        sacct -j "$job_id" --format=JobID,State,ExitCode -n -X | grep -E 'FAILED|TIMEOUT|OUT_OF_MEMORY|CANCELLED|NODE_FAIL' >&2 || true
         return 1
     fi
 }
@@ -48,10 +52,10 @@ if [ -f "$CONFIG_FILE" ]; then
     TMP_DIR_BASE="${CONFIG_processing_tmp_dir:-/hpc/temp/srivatsan_s/SPC_genome_preprocessing}"
     REFERENCE_GENOME="${CONFIG_reference_genome_dir:-/shared/biodata/reference/GATK/hg38}"
     VARIANT_CALLER="${CONFIG_variant_caller:-bcftools}"
-    READ1="${CONFIG_data_read1}"
-    READ2="${CONFIG_data_read2}"
-    READ_COUNT="${CONFIG_data_read_count}"
-    OUTPUT_NAME="${CONFIG_output_sample_name}"
+    READ1="${CONFIG_data_read1:-}"
+    READ2="${CONFIG_data_read2:-}"
+    READ_COUNT="${CONFIG_data_read_count:-}"
+    OUTPUT_NAME="${CONFIG_output_sample_name:-}"
 else
     # Hardcoded defaults if config.yaml doesn't exist
     SCRIPTS_DIR="."  # Project root directory
@@ -59,6 +63,10 @@ else
     TMP_DIR_BASE="/hpc/temp/srivatsan_s/SPC_genome_preprocessing"
     REFERENCE_GENOME="/shared/biodata/reference/GATK/hg38"
     VARIANT_CALLER="bcftools"
+    READ1=""
+    READ2=""
+    READ_COUNT=""
+    OUTPUT_NAME=""
 fi
 
 # Function to display help message
@@ -250,11 +258,11 @@ else
     CHUNK_LINES=$(( CHUNK_LINES / 4 * 4 ))
 
     # Step 3: Split each FASTQ file into chunks based on respective chunk size
-    # Limit to specified read count, then split into chunks
+    # Read through EOF (do not truncate with head -n if READ_COUNT is underestimated)
     # Use -d for numeric suffixes (00, 01, 02...) to avoid file extension collisions (e.g., 'gz')
     # Note: READ1 and READ2 are intentionally unquoted to allow shell expansion for multi-lane patterns
-    zcat $READ1 | head -n $total_lines | split -d -l $CHUNK_LINES - "$TMP_DIR/read1_chunk_" &
-    zcat $READ2 | head -n $total_lines | split -d -l $CHUNK_LINES - "$TMP_DIR/read2_chunk_" &
+    zcat $READ1 | split -d -l $CHUNK_LINES - "$TMP_DIR/read1_chunk_" &
+    zcat $READ2 | split -d -l $CHUNK_LINES - "$TMP_DIR/read2_chunk_" &
     wait
 
     ls "$TMP_DIR"/read1_chunk_* | sed 's/.*chunk_//' > "${RESULTS_DIR}/chunk_indices.txt"
@@ -330,13 +338,14 @@ N_GROUPS=$(ls ${GROUP_DIR}/group_* 2>/dev/null | wc -l)
 echo "  Created ${N_GROUPS} merge groups of ~${MERGE_GROUP_SIZE} SAMs each"
 echo ""
 
-# Stage 2: Submit parallel merge array
+# Stage 2: Submit parallel merge array (keep unfiltered so flagstat & --debug unmapped capture true rates)
 echo "Stage 2: Submitting parallel merge array (${N_GROUPS} jobs)..."
 parallel_merge_job=$(sbatch --parsable --array=1-${N_GROUPS} \
     "${SCRIPTS_DIR}/scripts/utils/parallel_merge_array.sh" \
     "${GROUP_DIR}" \
     "${INTERMEDIATE_DIR}" \
-    "${SAMPLE_NAME}")
+    "${SAMPLE_NAME}" \
+    "false")
 
 echo "  Parallel merge job ID: ${parallel_merge_job}"
 echo "  Waiting for parallel merge to complete..."
@@ -354,15 +363,15 @@ echo "  Merging ${N_INTERMEDIATE} intermediate BAMs into final sorted BAM..."
 # Final merge and sort (unfiltered first for accurate flagstat)
 # -c: Combine @RG headers with colliding IDs (preserve read groups)
 UNFILTERED_BAM="${BAM_FILE%.bam}.unfiltered.bam"
-samtools merge -@ 36 -c -b "${RESULTS_DIR}/intermediate_bam_list.txt" -O BAM - | \
-    samtools sort -@ 36 -o "${UNFILTERED_BAM}"
+samtools merge -@ "${THREADS}" -c -b "${RESULTS_DIR}/intermediate_bam_list.txt" -O BAM - | \
+    samtools sort -@ "${THREADS}" -o "${UNFILTERED_BAM}"
 
 echo "  ✓ Unfiltered BAM created: ${UNFILTERED_BAM}"
 
 # Run flagstat on unfiltered BAM to get true mapping rate
 echo "Running samtools flagstat (unfiltered)..."
 FLAGSTAT_FILE="${RESULTS_DIR}/flagstat.txt"
-samtools flagstat -@ 36 "${UNFILTERED_BAM}" > "${FLAGSTAT_FILE}"
+samtools flagstat -@ "${THREADS}" "${UNFILTERED_BAM}" > "${FLAGSTAT_FILE}"
 echo "Flagstat written to: ${FLAGSTAT_FILE}"
 cat "${FLAGSTAT_FILE}"
 echo ""
@@ -374,9 +383,9 @@ if [ "$DEBUG" = "true" ]; then
     echo "Debug: extracting unmapped reads + per-barcode knee plot"
     echo "=========================================="
     UNMAPPED_BAM="${DATA_DIR}/${SAMPLE_NAME}_unmapped.bam"
-    samtools view -@ 36 -f 4 -b "${UNFILTERED_BAM}" > "${UNMAPPED_BAM}"
-    samtools index -@ 36 "${UNMAPPED_BAM}"
-    samtools view -@ 36 "${UNMAPPED_BAM}" | \
+    samtools view -@ "${THREADS}" -f 4 -b "${UNFILTERED_BAM}" > "${UNMAPPED_BAM}"
+    samtools index -@ "${THREADS}" "${UNMAPPED_BAM}"
+    samtools view -@ "${THREADS}" "${UNMAPPED_BAM}" | \
         python "${SCRIPTS_DIR}/scripts/utils/readcounts.py" \
         -o "${RESULTS_DIR}/readcounts_unmapped.csv"
     cat "${RESULTS_DIR}/readcounts_unmapped.csv" | \
@@ -390,8 +399,8 @@ fi
 
 # Filter for properly paired reads and create final BAM
 echo "Filtering for properly paired reads..."
-samtools view -@ 36 -f 0x2 -b "${UNFILTERED_BAM}" | \
-    samtools sort -@ 36 -o "${BAM_FILE}"
+samtools view -@ "${THREADS}" -f 0x2 -b "${UNFILTERED_BAM}" | \
+    samtools sort -@ "${THREADS}" -o "${BAM_FILE}"
 debug_rm "${UNFILTERED_BAM}"
 
 echo "  ✓ Final BAM created: ${BAM_FILE}"
@@ -402,11 +411,11 @@ echo "=========================================="
 echo ""
 
 echo "Indexing BAM file..."
-samtools index -@ 36 "${BAM_FILE}"
+samtools index -@ "${THREADS}" "${BAM_FILE}"
 echo ""
 
 echo "Computing read counts per barcode..."
-samtools view -@ 36 "${BAM_FILE}" | python "${SCRIPTS_DIR}/scripts/utils/readcounts.py" -o "${RESULTS_DIR}/readcounts.csv"
+samtools view -@ "${THREADS}" "${BAM_FILE}" | python "${SCRIPTS_DIR}/scripts/utils/readcounts.py" -o "${RESULTS_DIR}/readcounts.csv"
 
 # Calculate barcode assignment statistics
 echo ""
@@ -460,6 +469,10 @@ fi
 
 DETECTED_CELL_COUNT=$(wc -l < "${RESULTS_DIR}/real_cells.txt")
 echo "Selected ${DETECTED_CELL_COUNT} cells"
+if [ "${DETECTED_CELL_COUNT}" -eq 0 ]; then
+    echo "ERROR: 0 cells detected in ${RESULTS_DIR}/real_cells.txt — aborting." >&2
+    exit 1
+fi
 echo "Concatenation and cell detection complete!"
 echo "=========================================="
 echo ""

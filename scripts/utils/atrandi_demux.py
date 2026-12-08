@@ -60,8 +60,17 @@ def find_max_distance(true_BCs):
 
     max_distances = {}
     for key, distances in BC_set_distances.items():
-        max_distances[key] =  min(distances)-2
+        # Exact tie-free Hamming correction bound: floor((d_min - 1) / 2)
+        max_distances[key] = max(0, (min(distances) - 1) // 2)
     return max_distances
+
+def format_header(header_line, corrected_bc):
+    """Safely append CB:Z (and BC:Z if Illumina index present) to a FASTQ header line."""
+    tokens = header_line.strip().split()
+    qname = tokens[0]
+    if len(tokens) > 1 and len(tokens[1]) > 7:
+        return f"{qname} BC:Z:{tokens[1][7:]} CB:Z:{corrected_bc}\n"
+    return f"{qname} CB:Z:{corrected_bc}\n"
 
 def correction(sequence, true_overhangs, true_BCs, max_distances, ignore_overhangs=False):
     """
@@ -71,6 +80,8 @@ def correction(sequence, true_overhangs, true_BCs, max_distances, ignore_overhan
     max_distances    : The maximum permissible Hamming distances (dictionary from find_max_distance())
     ignore_overhangs : If True, skip overhang sequence validation (boolean, default False)
     """
+    if len(sequence) < 46:
+        return None
     # Parse index sequence
     parts = [sequence[0:8], sequence[8:12], sequence[12:20], sequence[20:24], sequence[24:32], sequence[32:36], sequence[36:44], sequence[44:45]]
     seq_overhangs = {"D":parts[1],
@@ -153,21 +164,11 @@ def correct_fastqs_gz(R1_file, R2_file, R1_output, R2_output, true_BCs, true_ove
                 else:
                     mapped_reads += 1
                     # add barcode to read1 header
-                    read1_lines[0] = read1_lines[0].strip().split()
-                    # check for illumina demultiplexing index
-                    if len(read1_lines[0][1]) > 7:
-                        read1_lines[0] = f"{read1_lines[0][0]} BC:Z:{read1_lines[0][1][7:]} CB:Z:{corrected[0]}\n"  # Add barcode to header as optional flag, also preserve illumina multiplexing as optional flag
-                    elif len(read1_lines[0][1]) == 7:
-                        read1_lines[0] = f"{read1_lines[0][0]} CB:Z:{corrected[0]}\n"                               # Add barcode to header as optional flag, no illumina multiplexing index
+                    read1_lines[0] = format_header(read1_lines[0], corrected[0])
                     R1out.writelines(read1_lines)
 
                     # add barcode to read2 header, delete index from read2 sequence (and shorten quality scores to match)
-                    read2_lines[0] = read2_lines[0].strip().split()
-                    # check for illumina demultiplexing index
-                    if len(read2_lines[0][1]) > 7:
-                        read2_lines[0] = f"{read2_lines[0][0]} BC:Z:{read2_lines[0][1][7:]} CB:Z:{corrected[0]}\n"  # Add barcode to header as optional flag, also preserve illumina multiplexing as optional flag
-                    elif len(read2_lines[0][1]) == 7:
-                        read2_lines[0] = f"{read2_lines[0][0]} CB:Z:{corrected[0]}\n"                               # Add barcode to header as optional flag, no illumina multiplexing index
+                    read2_lines[0] = format_header(read2_lines[0], corrected[0])
                     read2_lines[1] = f"{corrected[1]}\n"                                                            # Remove barcode from genomic seq
                     read2_lines[3] = f"{read2_lines[3][len(corrected[0])+1:]}"                                      # Remove barcode from quality scores
                     R2out.writelines(read2_lines)
@@ -219,21 +220,11 @@ def correct_fastqs(R1_file, R2_file, R1_output, R2_output, true_BCs, true_overha
                 else:
                     mapped_reads += 1
                     # add barcode to read1 header
-                    read1_lines[0] = read1_lines[0].strip().split()
-                    # check for illumina demultiplexing index
-                    if len(read1_lines[0][1]) > 7:
-                        read1_lines[0] = f"{read1_lines[0][0]} BC:Z:{read1_lines[0][1][7:]} CB:Z:{corrected[0]}\n"  # Add barcode to header as optional flag, also preserve illumina multiplexing as optional flag
-                    elif len(read1_lines[0][1]) == 7:
-                        read1_lines[0] = f"{read1_lines[0][0]} CB:Z:{corrected[0]}\n"                               # Add barcode to header as optional flag, no illumina multiplexing index
+                    read1_lines[0] = format_header(read1_lines[0], corrected[0])
                     R1out.writelines(read1_lines)
 
                     # add barcode to read2 header, delete index from read2 sequence (and shorten quality scores to match)
-                    read2_lines[0] = read2_lines[0].strip().split()
-                    # check for illumina demultiplexing index
-                    if len(read2_lines[0][1]) > 7:
-                        read2_lines[0] = f"{read2_lines[0][0]} BC:Z:{read2_lines[0][1][7:]} CB:Z:{corrected[0]}\n"  # Add barcode to header as optional flag, also preserve illumina multiplexing as optional flag
-                    elif len(read2_lines[0][1]) == 7:
-                        read2_lines[0] = f"{read2_lines[0][0]} CB:Z:{corrected[0]}\n"                               # Add barcode to header as optional flag, no illumina multiplexing index
+                    read2_lines[0] = format_header(read2_lines[0], corrected[0])
                     read2_lines[1] = f"{corrected[1]}\n"                                                            # Remove barcode from genomic seq
                     read2_lines[3] = f"{read2_lines[3][len(corrected[0])+1:]}"                                      # Remove barcode from quality scores
                     R2out.writelines(read2_lines)

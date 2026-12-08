@@ -7,11 +7,23 @@ calculates the Gini coefficient, and outputs results to CSV.
 """
 
 import argparse
+import re
 import numpy as np
 import pandas as pd
 import pyBigWig
 import sys
 from pathlib import Path
+
+# Contigs to exclude by default (ALT haplotypes, unplaced/random scaffolds, decoys, viral/mitochondrial)
+_NON_PRIMARY_RE = re.compile(
+    r"(_alt$|_random$|^chrUn|^Un_|^HLA-|^chrEBV$|^EBV$|^chrM$|^MT$|^MtDNA$|^phiX|decoy)",
+    re.IGNORECASE,
+)
+
+def filter_primary_contigs(chrom_lengths):
+    """Exclude ALT, decoy, unplaced/random, and mitochondrial contigs unless none remain."""
+    filtered = {c: l for c, l in chrom_lengths.items() if not _NON_PRIMARY_RE.search(c)}
+    return filtered if filtered else chrom_lengths
 
 def create_uniform_bins(chrom_lengths, binsize):
     """Create uniform genomic bins."""
@@ -23,19 +35,19 @@ def create_uniform_bins(chrom_lengths, binsize):
     return uniform_bins
 
 def map_coverage_to_bins(bigwig_file, uniform_bins):
-    """Map coverage values from bigwig to uniform bins."""
+    """Map mean coverage values from bigwig to uniform bins (NaN-safe for any bin size)."""
     coverage = []
     bw = pyBigWig.open(bigwig_file)
     for chrom, start, end in uniform_bins:
         try:
-            values = bw.values(chrom, start, end, numpy=False)
-            interval_value = values[0] if values else 0
-            coverage.append(interval_value if interval_value is not None else 0)
+            stat = bw.stats(chrom, start, end, type="mean")
+            val = stat[0] if stat else 0.0
+            coverage.append(0.0 if (val is None or np.isnan(val)) else float(val))
         except RuntimeError:
             # Handle chromosomes not in bigwig
-            coverage.append(0)
+            coverage.append(0.0)
     bw.close()
-    return np.array(coverage)
+    return np.array(coverage, dtype=float)
 
 def compute_lorenz_curve(coverage, n_points=100):
     """
@@ -53,21 +65,18 @@ def compute_lorenz_curve(coverage, n_points=100):
 
     prop = coverage / total_coverage
 
-    # Filter out zeros (uncomment)
-#    prop = prop[prop > 0]
-
     # Sort
     prop_sorted = np.sort(prop)
 
     # Compute cumulative sum
     y = np.cumsum(prop_sorted)
 
-    # Create x-axis (cumulative fraction of bins)
-    x = np.arange(len(prop)) / len(prop)
+    # Create x-axis (cumulative fraction of bins, spanning 1/N .. 1.0)
+    x = np.arange(1, len(prop) + 1) / len(prop)
 
-    # Prepend zeros for proper Lorenz curve
-    x = np.concatenate(([0], x))
-    y = np.concatenate(([0], y))
+    # Prepend zeros for proper Lorenz curve starting at (0, 0) and ending at (1, 1)
+    x = np.concatenate(([0.0], x))
+    y = np.concatenate(([0.0], y))
 
     # Compute Gini coefficient
     auc = np.trapz(y, x)
@@ -106,6 +115,8 @@ Examples:
                         help='Number of points in output Lorenz curve (default: 100)')
     parser.add_argument('--gini-output', type=str,
                         help='Optional file to write Gini coefficient (default: print to stdout)')
+    parser.add_argument('--include-all-contigs', action='store_true',
+                        help='Include ALT, decoy, unplaced, and mitochondrial contigs (excluded by default)')
 
     args = parser.parse_args()
 
@@ -125,6 +136,11 @@ Examples:
     bw = pyBigWig.open(args.bigwig)
     chrom_lengths = bw.chroms()
     bw.close()
+
+    if not args.include_all_contigs:
+        n_before = len(chrom_lengths)
+        chrom_lengths = filter_primary_contigs(chrom_lengths)
+        print(f"Filtered to {len(chrom_lengths)} primary contigs (excluded {n_before - len(chrom_lengths)} ALT/decoy/unplaced/chrM contigs)")
 
     # Create bins and extract coverage
     print(f"Creating {args.binsize}bp bins...")

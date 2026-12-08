@@ -159,61 +159,24 @@ elif [ "$VARIANT_CALLER" = "gatk" ]; then
     echo ""
 
     ##############################################################################################################
-    # Step 3: Submit per-interval GenomicsDB import array job (depends on interval generation)
+    # Step 3: Dispatch GenomicsDBImport -> GenotypeGVCFs -> merge sized dynamically to actual interval count
     ##############################################################################################################
 
-    echo "Step 3: Submitting per-interval GenomicsDB import array..."
-    echo "  (Will run after interval generation completes)"
+    echo "Step 3: Submitting GATK joint calling dispatch job (sizes arrays after intervals exist)..."
 
-    genomicsdb_array_ID=$(sbatch --parsable \
+    dispatch_job_ID=$(sbatch --parsable \
         --dependency=afterok:${interval_gen_job_ID} \
-        --array=1-${SCATTER_COUNT} \
-        "${SCRIPTS_DIR}/scripts/CapWGS/gatk_genomicsdb_import_array.sh" \
+        "${SCRIPTS_DIR}/scripts/CapWGS/gatk_joint_calling_parallel_dispatch.sh" \
+        "${SCRIPTS_DIR}" \
         "${ALIGNED_DIR}" \
         "${GENOMICSDB_DIR}" \
         "${SAMPLE_MAP}" \
         "${REFERENCE_GENOME}" \
-        "${INTERVAL_LIST}")
-
-    echo "GenomicsDB import array submitted: ${genomicsdb_array_ID}"
-    echo "  Importing ${SCATTER_COUNT} intervals in parallel"
-    echo ""
-
-    ##############################################################################################################
-    # Step 4: Submit per-interval joint calling array job (depends on GenomicsDB)
-    ##############################################################################################################
-
-    echo "Step 4: Submitting per-interval joint calling array..."
-
-    jc_array_ID=$(sbatch --parsable \
-        --dependency=afterok:${genomicsdb_array_ID} \
-        --array=1-${SCATTER_COUNT} \
-        "${SCRIPTS_DIR}/scripts/CapWGS/gatk_joint_calling_parallel_array.sh" \
-        "${GENOMICSDB_DIR}" \
         "${PER_INTERVAL_DIR}" \
-        "${REFERENCE_GENOME}" \
-        "${INTERVAL_LIST}")
+        "${INTERVAL_LIST}" \
+        "${FINAL_VCF}")
 
-    echo "Joint calling array submitted: ${jc_array_ID}"
-    echo "  Calling ${SCATTER_COUNT} intervals in parallel"
-    echo "  (Will run after GenomicsDB import completes)"
-    echo ""
-
-    ##############################################################################################################
-    # Step 5: Submit merge job (depends on joint calling completion)
-    ##############################################################################################################
-
-    echo "Step 5: Submitting merge job..."
-
-    merge_job_ID=$(sbatch --parsable \
-        --dependency=afterok:${jc_array_ID} \
-        "${SCRIPTS_DIR}/scripts/CapWGS/gatk_joint_calling_parallel_merge.sh" \
-        "${PER_INTERVAL_DIR}" \
-        "${FINAL_VCF}" \
-        "${INTERVAL_LIST}")
-
-    echo "Merge job submitted: ${merge_job_ID}"
-    echo "  (Will run after joint calling completes)"
+    echo "Dispatch job submitted: ${dispatch_job_ID}"
     echo ""
 
     ##############################################################################################################
@@ -224,9 +187,7 @@ elif [ "$VARIANT_CALLER" = "gatk" ]; then
     echo ""
     echo "Job chain:"
     echo "  0. Generate intervals: ${interval_gen_job_ID} (~${SCATTER_COUNT} balanced intervals)"
-    echo "  1. GenomicsDB import: ${genomicsdb_array_ID} (${SCATTER_COUNT} intervals)"
-    echo "  2. Joint calling: ${jc_array_ID} (${SCATTER_COUNT} intervals)"
-    echo "  3. Merge VCFs: ${merge_job_ID}"
+    echo "  1. Dispatch GenomicsDB + GenotypeGVCFs + merge: ${dispatch_job_ID} (children sized dynamically)"
     echo ""
     echo "Output files:"
     echo "  Intervals: ${TMP_DIR}/intervals/"
