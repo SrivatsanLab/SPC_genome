@@ -25,29 +25,37 @@ def filter_primary_contigs(chrom_lengths):
     filtered = {c: l for c, l in chrom_lengths.items() if not _NON_PRIMARY_RE.search(c)}
     return filtered if filtered else chrom_lengths
 
-def create_uniform_bins(chrom_lengths, binsize):
-    """Create uniform genomic bins."""
-    uniform_bins = []
-    for chrom, length in chrom_lengths.items():
-        for start in range(0, length, binsize):
-            end = min(start + binsize, length)
-            uniform_bins.append((chrom, start, end))
-    return uniform_bins
-
-def map_coverage_to_bins(bigwig_file, uniform_bins):
-    """Map mean coverage values from bigwig to uniform bins (NaN-safe for any bin size)."""
-    coverage = []
+def extract_binned_coverage(bigwig_file, chrom_lengths, binsize):
+    """Extract exact mean coverage per uniform bin using pyBigWig intervals (fast & NaN-safe)."""
     bw = pyBigWig.open(bigwig_file)
-    for chrom, start, end in uniform_bins:
+    chunks = []
+    for chrom, length in chrom_lengths.items():
+        n_bins = (length + binsize - 1) // binsize
+        bin_sums = np.zeros(n_bins, dtype=np.float64)
+        bin_lens = np.full(n_bins, binsize, dtype=np.float64)
+        rem = length % binsize
+        if rem:
+            bin_lens[-1] = rem
         try:
-            stat = bw.stats(chrom, start, end, type="mean")
-            val = stat[0] if stat else 0.0
-            coverage.append(0.0 if (val is None or np.isnan(val)) else float(val))
+            ivs = bw.intervals(chrom)
         except RuntimeError:
-            # Handle chromosomes not in bigwig
-            coverage.append(0.0)
+            ivs = None
+        if ivs:
+            for s, e, v in ivs:
+                if v is None or v == 0.0 or np.isnan(v):
+                    continue
+                b0 = s // binsize
+                b1 = (e - 1) // binsize
+                if b0 == b1:
+                    bin_sums[b0] += v * (e - s)
+                else:
+                    bin_sums[b0] += v * ((b0 + 1) * binsize - s)
+                    if b1 > b0 + 1:
+                        bin_sums[b0 + 1:b1] += v * binsize
+                    bin_sums[b1] += v * (e - b1 * binsize)
+        chunks.append(bin_sums / bin_lens)
     bw.close()
-    return np.array(coverage, dtype=float)
+    return np.concatenate(chunks) if chunks else np.array([], dtype=np.float64)
 
 def compute_lorenz_curve(coverage, n_points=100):
     """
@@ -78,9 +86,10 @@ def compute_lorenz_curve(coverage, n_points=100):
     x = np.concatenate(([0.0], x))
     y = np.concatenate(([0.0], y))
 
-    # Compute Gini coefficient
-    auc = np.trapz(y, x)
-    gini = 1 - 2 * auc
+    # Compute Gini coefficient (NumPy 1.x and 2.x compatible)
+    _trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")
+    auc = float(_trapz(y, x))
+    gini = 1.0 - 2.0 * auc
 
     # Interpolate to common scale for consistent output
     common_x = np.linspace(0, 1, n_points)
@@ -142,11 +151,10 @@ Examples:
         chrom_lengths = filter_primary_contigs(chrom_lengths)
         print(f"Filtered to {len(chrom_lengths)} primary contigs (excluded {n_before - len(chrom_lengths)} ALT/decoy/unplaced/chrM contigs)")
 
-    # Create bins and extract coverage
-    print(f"Creating {args.binsize}bp bins...")
-    bins = create_uniform_bins(chrom_lengths, args.binsize)
-    print(f"Extracting coverage for {len(bins):,} bins...")
-    coverage = map_coverage_to_bins(args.bigwig, bins)
+    # Extract exact binned coverage across selected chromosomes
+    n_bins = sum((l + args.binsize - 1) // args.binsize for l in chrom_lengths.values())
+    print(f"Extracting {args.binsize}bp coverage for {n_bins:,} bins...")
+    coverage = extract_binned_coverage(args.bigwig, chrom_lengths, args.binsize)
 
     # Compute Lorenz curve
     print("Computing Lorenz curve...")
